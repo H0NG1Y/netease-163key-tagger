@@ -22,7 +22,7 @@ import { readTags, write163Key, detectFormat, parseId3v2, parseFlac, isProtected
 import { parseFilename, pickBest, DURATION_TOLERANCE_MS } from './lib/match.mjs';
 import { systemMusicDir } from './lib/paths.mjs';
 import { readCredential, writeCredential, clearCredential, maskCookie, hasLoginToken } from './lib/credential.mjs';
-import { loginByQrcode, verifyCookie } from './lib/login.mjs';
+import { verifyCookie } from './lib/login.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // exe 态：源码被释放到临时目录，配置与产物必须落在用户数据目录，
@@ -738,69 +738,6 @@ function cmdVerify(flags) {
 // 登录是「增强」不是「前置」：没登录照样能匿名搜索，只是 VIP / 高码率等
 // 接口会降级。所以这三个命令失败也不该影响其它命令。
 
-async function cmdLogin(flags) {
-  const timeoutMs = Number(flags.timeout ?? 180000);
-  const intervalMs = Math.max(500, Number(flags.interval ?? 2000));
-
-  console.log('正在向网易云申请登录二维码…');
-  const result = await loginByQrcode({
-    timeoutMs,
-    intervalMs,
-    onEvent: (e) => {
-      if (e.type === 'qrcode') {
-        console.log('');
-        console.log('请用「网易云音乐」手机 App 扫描下面的二维码：');
-        console.log('');
-        console.log(e.ascii);
-        console.log('');
-        console.log('（扫不出来时，把这段地址手动粘到手机浏览器 / 二维码工具里：）');
-        console.log(`  ${e.url}`);
-        console.log('');
-        console.log('等待扫码…');
-      } else if (e.type === 'status') {
-        if (e.status === 'waiting') return; // 801 反复出现，别刷屏
-        if (e.status === 'scanned') console.log('✓ 已扫码，请在手机上点「确认登录」…');
-        else if (e.status === 'expired') console.log('✗ 二维码已过期');
-        else console.log(`  状态：${e.status} (${e.code}) ${e.message || ''}`);
-      } else if (e.type === 'poll-error') {
-        console.log(`  （轮询出错，继续重试：${e.message}）`);
-      }
-    },
-  });
-
-  if (!result.ok) {
-    const why = {
-      expired: '二维码过期了，重新跑一次 login 即可',
-      timeout: `等了 ${Math.round(timeoutMs / 1000)} 秒还没扫码，已放弃`,
-      cancelled: '已取消',
-      'no-cookie': `收到登录成功但没拿到 MUSIC_U（${result.detail || ''}）`,
-    }[result.reason] || result.reason;
-    console.error(`\n登录失败：${why}`);
-    return 1;
-  }
-
-  const acc = result.account || {};
-  const info = writeCredential(DATA, {
-    cookie: result.cookie,
-    nickname: acc.nickname || '',
-    userId: acc.userId ?? null,
-    avatarUrl: acc.avatarUrl || '',
-  });
-
-  console.log('');
-  console.log(`✓ 登录成功：${acc.nickname || '(未取到昵称)'}${acc.userId ? ` (uid ${acc.userId})` : ''}`);
-  console.log(`  凭证已保存：${info.path}（${info.bytes} 字节）`);
-  console.log(
-    info.acl.ok
-      ? `  文件权限已收紧：${info.acl.method} → ${info.acl.detail}`
-      : `  ⚠ 文件权限收紧失败（${info.acl.method}: ${info.acl.detail}），请自行确认该文件仅本人可读`,
-  );
-  console.log('');
-  console.log('  提醒：这是明文凭据，能直接登录你的网易云账号。别提交到 git、别发给别人。');
-  console.log('  退出登录：node apply.mjs logout');
-  return 0;
-}
-
 function cmdLogout() {
   const r = clearCredential(DATA);
   if (r.removed) console.log(`✓ 已删除本地登录凭证：${r.path}`);
@@ -819,7 +756,7 @@ async function cmdWhoami(flags) {
       return v.valid ? 0 : 1;
     }
     console.log('当前：未登录（匿名模式）');
-    console.log('登录后能拿到更完整的元数据（VIP / 高码率）。登录：node apply.mjs login');
+    console.log('登录后能拿到更完整的元数据（VIP / 高码率）。登录：在 Web 界面点右上角「登录」');
     return 0;
   }
 
@@ -849,7 +786,7 @@ async function cmdWhoami(flags) {
     return 0;
   }
   console.log(`✗ 登录态已失效：${v.reason}`);
-  console.log('  建议重新登录：node apply.mjs login');
+  console.log('  建议在 Web 界面重新登录');
   return 1;
 }
 
@@ -923,7 +860,6 @@ const USAGE = `netease-163key-tagger
                           [--no-flac-comment-copy] [--include-review] [--all]
                           [--meta] [--cover]
   node apply.mjs verify   [--root DIR] [--report FILE] [--out FILE]
-  node apply.mjs login    [--timeout MS] [--interval MS]
   node apply.mjs logout
   node apply.mjs whoami   [--offline]
   node apply.mjs self-test
@@ -936,7 +872,7 @@ match 默认每个查询拉 --search-limit 条（默认 100）——匿名搜索
 原唱在更深的位置；每个文件最多试 --max-queries 个查询（默认 2），拿到时长自洽的自动候选就收手。
 
 登录是可选的增强项：不登录也能匿名搜索、匹配、写标签，功能不降级。
-login 用手机网易云 App 扫码，成功后把登录凭证明文存到
+登录请在 Web 界面右上角「登录」→「用浏览器登录」（推荐）或手动导入 Cookie，成功后凭证明文存到
 %USERPROFILE%\\.netease-163key-tagger\\cookie.json（仅本人可读），用于提高
 VIP / 高码率曲目的元数据命中率。logout 删除该文件；whoami 查看当前登录态。
 注意：该文件等价于账号密码，别提交到 git、别外传。`;
@@ -962,9 +898,6 @@ export const done = (async () => {
         break;
       case 'verify':
         process.exitCode = cmdVerify(flags) ? 1 : 0;
-        break;
-      case 'login':
-        process.exitCode = await cmdLogin(flags);
         break;
       case 'logout':
         process.exitCode = cmdLogout(flags);

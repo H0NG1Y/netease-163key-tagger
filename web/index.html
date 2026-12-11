@@ -17,14 +17,14 @@
       </div>
       <div class="topbar-actions">
         <div class="account" id="account">
-          <button class="btn ghost acct-btn" id="btn-login" title="用手机网易云 App 扫码登录，可提高 VIP 曲目的匹配成功率">登录</button>
+          <button class="btn ghost acct-btn" id="btn-login" title="登录后可提高 VIP 曲目的匹配成功率">登录</button>
         </div>
         <button class="btn ghost" id="btn-settings">设置</button>
         <button class="btn ghost" id="btn-client">客户端检查</button>
       </div>
     </header>
 
-    <!-- 扫码登录弹层 -->
+    <!-- 登录弹层 -->
     <div class="modal" id="login-modal" hidden>
       <div class="modal-box login-card">
         <div class="login-head">
@@ -44,36 +44,8 @@
             <p class="primary-note" id="browser-login-status"></p>
           </section>
 
-          <div class="login-alt"><span>其他登录方式</span></div>
-
-          <!-- ② 扫码（被风控挡住时基本走不通，保留备用） -->
-          <details class="login-sec" id="login-qr-wrap">
-            <summary>用手机扫码登录</summary>
-            <div class="login-sec-body">
-              <div class="qr-wrap">
-                <div class="qr-box" id="qr-box"><span class="qr-hint">展开后自动获取二维码</span></div>
-                <div class="qr-mask" id="qr-mask" hidden></div>
-              </div>
-              <p class="login-status" id="login-status"></p>
-              <p class="login-url" id="login-url"></p>
-
-              <!-- 风控拦截时出现：扫码走不通就直接切手动导入 -->
-              <div class="login-blocked" id="login-blocked" hidden>
-                <p class="blocked-text" id="blocked-text"></p>
-                <p class="blocked-hint">
-                  扫码接口被网易云的风控挡住时，改用它更靠谱：回到上面的「用浏览器登录」，
-                  或者展开下面的「手动导入 Cookie」。
-                </p>
-                <button class="btn sm" id="btn-goto-import">改用手动导入 Cookie</button>
-              </div>
-
-              <div class="login-actions">
-                <button class="btn sm" id="btn-login-refresh">换一张</button>
-              </div>
-            </div>
-          </details>
-
-          <!-- ③ 兜底：手动粘贴 Cookie -->
+          <div class="login-alt"><span>或者</span></div>
+          <!-- ② 兜底：手动粘贴 Cookie -->
           <details class="login-sec" id="login-import-wrap">
             <summary>手动导入 Cookie（兜底）</summary>
             <div class="login-sec-body">

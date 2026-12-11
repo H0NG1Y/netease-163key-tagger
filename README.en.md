@@ -282,17 +282,16 @@ live on the same machine; encrypting would only move the plaintext and imply a s
 So: do not commit it, do not send it to anyone, do not put it on a synced or shared drive.
 If that risk is not acceptable, **just don't log in** — anonymous mode is fully functional.
 
-#### Three ways to log in
+#### Two ways to log in
 
 Open the login dialog from the "登录" button in the header. **The first one is recommended:**
 
 | Way | How | Notes |
 | --- | --- | --- |
 | **① Sign in with a browser** (recommended) | Click "用浏览器登录" → a separate Chrome window opens → sign in to NetEase Cloud Music normally → the tool reads the session and closes the window | Signing in from a real browser does not trip NetEase's risk control; no DevTools, no pasting |
-| ② QR code | Expand "用手机扫码登录" → scan with the mobile app → confirm on the phone | Some networks get blocked by NetEase's risk control (code 8821 + a captcha); if so, use way ① |
-| ③ Paste the cookie manually (fallback) | Sign in in your own browser → F12 → Application → Cookies → copy the `MUSIC_U` value → paste it in | Last resort when the other two don't work |
+| **② Paste the cookie manually** (fallback) | Sign in in your own browser → F12 → Application → Cookies → copy the `MUSIC_U` value → paste it in | Fallback when the first way does not work |
 
-Command line equivalent is `node apply.mjs login` (QR). Your password never passes through this tool.
+Your password never passes through this tool; the credential stays in server memory and is never sent back to the page or the terminal.
 
 **Details of way ①**, since it launches a browser:
 
@@ -312,9 +311,7 @@ Command line equivalent is `node apply.mjs login` (QR). Your password never pass
 - It gives up after 5 minutes of waiting; cancelling or closing the window also aborts and cleans up.
 - Browser discovery checks common install paths first, then the Windows registry, so a non-default drive works.
 
-**What a blocked QR login looks like**: red text saying NetEase considers the network risky (code 8821),
-plus a button that switches you to manual import. It is not a bug in this tool — just switch methods.
-
+**If NetEase rejects the login**, the dialog says so in red and you can fall back to pasting the cookie manually. It is not a bug in this tool.
 ## FAQ
 
 **Low match rate?** Make sure filenames follow `artist - title`. For stubborn ones, edit the keyword in the review drawer or paste a song ID / share link.

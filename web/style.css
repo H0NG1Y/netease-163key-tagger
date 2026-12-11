@@ -791,7 +791,7 @@ button:disabled {
   margin: 3px 0;
 }
 
-/* ── 登录（扫码）─────────────────────────────────────────── */
+/* ── 登录（浏览器登录 / 手动导入 Cookie）──────────────────── */
 
 .account {
   display: inline-flex;
@@ -1005,98 +1005,6 @@ button:disabled {
   padding-top: 0;
   border-top: none;
 }
-.qr-wrap {
-  position: relative;
-  width: 232px;
-  margin: 0 auto;
-}
-.qr-box {
-  width: 232px;
-  height: 232px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: #fff;
-  display: grid;
-  place-items: center;
-  padding: 8px;
-}
-.qr-box svg {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-.qr-hint {
-  font-size: 12px;
-  color: var(--muted);
-}
-.qr-mask {
-  position: absolute;
-  inset: 0;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.86);
-  backdrop-filter: blur(1px);
-}
-.login-status {
-  text-align: center;
-  margin: 12px 0 0;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-  min-height: 20px;
-}
-.login-status.ok {
-  color: var(--green);
-}
-.login-status.warn {
-  color: var(--amber);
-}
-.login-status.bad {
-  color: var(--red);
-}
-.login-url {
-  margin: 6px 0 0;
-  font-size: 10.5px;
-  color: var(--muted);
-  text-align: center;
-  word-break: break-all;
-  line-height: 1.5;
-  min-height: 0;
-}
-.login-actions {
-  display: flex;
-  justify-content: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 12px;
-}
-
-/* 风控拦截提示块 */
-.login-blocked {
-  margin: 12px 0 0;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--red-soft);
-  border: 1px solid rgba(220, 38, 38, 0.25);
-}
-.login-blocked .blocked-text {
-  margin: 0 0 6px;
-  font-size: 12.5px;
-  font-weight: 600;
-  line-height: 1.6;
-  color: var(--red);
-  word-break: break-word;
-}
-.login-blocked .blocked-hint {
-  margin: 0 0 8px;
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--muted);
-}
-.login-blocked a {
-  color: var(--accent);
-  word-break: break-all;
-}
-
 /* 手动导入面板 */
 .import-panel {
   margin-top: 14px;

@@ -22,9 +22,8 @@ import * as api from './lib/netease-api.mjs';
 import { isDefiniteUgc, catalogScore, parseFilename, pickBest, DURATION_TOLERANCE_MS } from './lib/match.mjs';
 import { systemMusicDir } from './lib/paths.mjs';
 import { readCredential, writeCredential, clearCredential, hasLoginToken } from './lib/credential.mjs';
-import { createLoginSession, checkLogin, verifyCookie, fetchAccount, importCookie } from './lib/login.mjs';
+import { verifyCookie, fetchAccount, importCookie } from './lib/login.mjs';
 import { loginViaBrowser, findBrowser } from './lib/browser-login.mjs';
-import { toSvg } from './lib/qrcode.mjs';
 import { pushRootHistory, removeRootFromHistory, MAX_ROOT_HISTORY } from './lib/root-history.mjs';
 import { buildPickFolderCommand } from './lib/pick-folder.mjs';
 
@@ -78,12 +77,13 @@ if (Array.isArray(config.protect)) for (const d of config.protect) if (d) addPro
 /** 实际生效的音乐目录：设置里留空就落到系统自带的音乐文件夹 */
 const effectiveRoot = () => config.root || systemMusicDir();
 
-// ── 登录（扫码）───────────────────────────────────────────────
+// ── 登录 ─────────────────────────────────────────────────────
 // 登录是增强项，不是前置条件：没登录照样匿名搜索/匹配/写标签。
 // 凭证文件 cookie.json 只在服务端内存里流转，绝不出现在任何报告、日志、SSE 事件里。
-
-/** 当前进行中的扫码会话（同一时刻只允许一个，避免两个二维码互相抢） */
-let loginSession = null;
+//
+// 两条路：① 浏览器登录（主推）② 手动导入 Cookie（兜底）。
+// 历史上的扫码登录已整条删除 —— 第三方发起扫码受网易云 IP / 环境级风控（8821），
+// 改不动也绕不开，留着只会让用户卡在「已扫码等确认」那一屏。
 
 /**
  * 浏览器登录会话（主推的登录方式）。
@@ -111,25 +111,11 @@ function loginState() {
     userId: cred?.userId ?? null,
     avatarUrl: cred?.avatarUrl || '',
     savedAt: cred?.savedAt || '',
-    pending: loginSession
-      ? { status: loginSession.status, code: loginSession.code, unikey: loginSession.unikey }
-      : null,
     apiCookieConfigured: !!api.getApiStats?.().cookieConfigured,
   };
 }
 
 applyStoredCredential();
-
-/** 扫码会话 → 前端需要的二维码数据（SVG + 兜底 URL） */
-function qrPayload(s) {
-  return {
-    unikey: s.unikey,
-    url: s.url,
-    svg: toSvg(s.url, { scale: 6, margin: 2 }),
-    status: s.status,
-    code: s.code,
-  };
-}
 
 // ── 任务管理 ─────────────────────────────────────────────────
 
@@ -574,93 +560,6 @@ async function handleApi(req, res, url) {
     return json(res, 200, loginState());
   }
 
-  // 开一个新的扫码会话，返回二维码 SVG（前端直接塞进弹层）
-  if (p === '/api/login/start' && req.method === 'POST') {
-    if (loginSession && loginSession.status !== 'expired') {
-      // 已经有一个在等，直接复用它，别让用户看到两个二维码
-      return json(res, 200, { ok: true, reused: true, ...qrPayload(loginSession) });
-    }
-    try {
-      const s = await createLoginSession();
-      loginSession = { ...s, status: 'waiting', code: 801, createdAt: Date.now() };
-      return json(res, 200, { ok: true, ...qrPayload(loginSession) });
-    } catch (e) {
-      loginSession = null;
-      return json(res, 500, { ok: false, error: e.message });
-    }
-  }
-
-  // 轮询：前端每 2 秒打一次，服务端去问网易云
-  if (p === '/api/login/poll') {
-    if (!loginSession) return json(res, 200, { ok: false, reason: 'no-session', status: 'expired', code: 800 });
-    // 本地也判一次过期：网易云的 unikey 大约 5 分钟，这里按 4 分钟兜底
-    if (Date.now() - loginSession.createdAt > 4 * 60 * 1000 && loginSession.status === 'waiting') {
-      loginSession = { ...loginSession, status: 'expired', code: 800 };
-      return json(res, 200, { ok: false, reason: 'expired', status: 'expired', code: 800 });
-    }
-    try {
-      const r = await checkLogin(loginSession.unikey);
-      // [DIAG-LOGIN] 临时诊断：定位「手机点确认后一直卡在 802」。撤除时删掉这个 if 块即可。
-      // r.raw 是响应体（不含 cookie 值，cookie 只在 Set-Cookie 头里，那边已打码）；env 开关与 login.mjs 共用。
-      if (process.env.NETEASE_DIAG_LOGIN === '1') {
-        console.log(
-          `[DIAG-POLL] status=${r.status} code=${r.code} cookie=${r.cookie ? 'YES' : 'NO'} raw=${JSON.stringify(r.raw)}`,
-        );
-      }
-      loginSession = { ...loginSession, status: r.status, code: r.code };
-      if (r.status === 'expired') {
-        return json(res, 200, { ok: false, reason: 'expired', status: 'expired', code: r.code });
-      }
-      // 风控拦截（8821 / -462 / ...）：这不是「再等等就好」，得让用户换环境或改用手动导入。
-      // 会话直接废掉，避免「换一张」又拿回同一个被拦的码。
-      if (r.status === 'blocked') {
-        loginSession = null;
-        return json(res, 200, {
-          ok: false,
-          reason: 'blocked',
-          status: 'blocked',
-          code: r.code,
-          message: r.message || '',
-          redirectUrl: r.redirectUrl || '',
-          captchaId: r.captchaId || '',
-        });
-      }
-      if (r.status === 'confirmed') {
-        if (!r.cookie) {
-          loginSession = null;
-          return json(res, 200, { ok: false, reason: 'no-cookie', status: 'confirmed', code: r.code });
-        }
-        const acc = await fetchAccount(r.cookie);
-        const info = writeCredential(DATA, {
-          cookie: r.cookie,
-          nickname: acc.nickname || '',
-          userId: acc.userId ?? null,
-          avatarUrl: acc.avatarUrl || '',
-        });
-        api.configureNeteaseApi({ cookie: r.cookie });
-        loginSession = null;
-        return json(res, 200, {
-          ok: true,
-          status: 'confirmed',
-          code: r.code,
-          nickname: acc.nickname || '',
-          userId: acc.userId ?? null,
-          avatarUrl: acc.avatarUrl || '',
-          acl: info.acl,
-        });
-      }
-      return json(res, 200, { ok: true, status: r.status, code: r.code, message: r.message || '' });
-    } catch (e) {
-      // 单次轮询失败不算登录失败，前端会继续轮询
-      return json(res, 200, { ok: false, reason: 'poll-error', status: loginSession.status, error: e.message });
-    }
-  }
-
-  if (p === '/api/login/cancel' && req.method === 'POST') {
-    loginSession = null;
-    return json(res, 200, { ok: true });
-  }
-
   // 联网校验当前凭证是否还有效（whoami 的 Web 版）
   if (p === '/api/login/verify' && req.method === 'POST') {
     const cred = readCredential(DATA);
@@ -684,7 +583,6 @@ async function handleApi(req, res, url) {
   if (p === '/api/login/logout' && req.method === 'POST') {
     const r = clearCredential(DATA);
     api.configureNeteaseApi({ cookie: '' });
-    loginSession = null;
     return json(res, 200, { ok: true, removed: r.removed });
   }
 
@@ -767,7 +665,6 @@ async function handleApi(req, res, url) {
             avatarUrl: v.avatarUrl || '',
           });
           api.configureNeteaseApi({ cookie: rescuedCookie });
-          loginSession = null;
           browserLogin = {
             ...browserLogin,
             status: 'done',
@@ -823,7 +720,7 @@ async function handleApi(req, res, url) {
   }
 
   /**
-   * 手动导入 Cookie —— 绕开扫码风控的主方案。
+   * 手动导入 Cookie —— 浏览器登录不通时的兜底方案。
    * 请求体 { cookie: "MUSIC_U=xxx" }（也可以是完整 Cookie 串）。
    *
    * 安全口径：这里收到的 cookie **绝不**写日志、绝不回显、绝不进 out/ 报告。
@@ -855,7 +752,6 @@ async function handleApi(req, res, url) {
         avatarUrl: r.account.avatarUrl || '',
       });
       api.configureNeteaseApi({ cookie: r.cookie });
-      loginSession = null; // 已经拿到正牌凭证，没在等的扫码会话留着没意义
       return json(res, 200, {
         ok: true,
         nickname: r.account.nickname || '',

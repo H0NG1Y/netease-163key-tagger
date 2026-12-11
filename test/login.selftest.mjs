@@ -20,8 +20,7 @@ import {
   findLeakedCookie,
   tightenAcl,
 } from '../lib/credential.mjs';
-import { toSvg, toTerminal, encodeQR } from '../lib/qrcode.mjs';
-import { QR_STATUS, BLOCKED_CODES, isBlocked, importCookie } from '../lib/login.mjs';
+import { importCookie } from '../lib/login.mjs';
 import { findBrowser, removeProfile, killTree } from '../lib/browser-login.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -173,53 +172,6 @@ ok(findLeakedCookie(`value=${secret}`, SAMPLE_COOKIE) !== null, '只泄露 MUSIC
 // 空 cookie 时永远不报（避免误伤）
 ok(findLeakedCookie(cleanReport, '') === null, '没有凭据时不误报');
 
-// ── [L6] 二维码编码器 ────────────────────────────────────────
-
-console.log('\n[L6] 二维码编码器');
-const QR_URL = 'https://music.163.com/login?codekey=88c883bb-ed9b-4c1d-ad14-b2fbbcafc145&chainId=v1_932A0FA10FF6E3CA69DE6AE107C68CEAC69D981729F939B01520_web_login_1796964960528';
-const q = encodeQR(QR_URL);
-ok(q.modules.length === q.size, '模块矩阵是 size×size');
-ok(q.size === 17 + 4 * q.version, `尺寸 = 17+4×version（v${q.version} → ${q.size}）`);
-ok(q.version >= 1 && q.version <= 20, `版本在 1..20 内（${q.version}）`);
-ok(q.mask >= 0 && q.mask < 8, `掩码编号合法（${q.mask}）`);
-// 三个定位图案的左上角必须是深色
-ok(q.modules[0][0] === 1, '左上定位图案角点是深色');
-ok(q.modules[0][q.size - 1] === 1, '右上定位图案角点是深色');
-ok(q.modules[q.size - 1][0] === 1, '左下定位图案角点是深色');
-// 时序图案（第 6 行/列）交替
-let timingOk = true;
-for (let i = 8; i < q.size - 8; i++) {
-  const expect = i % 2 === 0 ? 1 : 0;
-  if (q.modules[6][i] !== expect) timingOk = false;
-}
-ok(timingOk, '水平时序图案交替正确');
-
-const svg = toSvg('HELLO', { scale: 4, margin: 2 });
-ok(svg.startsWith('<svg'), 'toSvg 输出 SVG');
-ok(svg.includes('viewBox'), 'SVG 带 viewBox');
-ok(!svg.includes('<script'), 'SVG 里没有脚本（不会引入 XSS）');
-
-const term = toTerminal('HELLO', { margin: 1 });
-ok(typeof term === 'string' && term.split('\n').length > 5, 'toTerminal 输出多行');
-ok(/[█▀▄]/.test(term), '终端二维码用了方块字符');
-
-// 不同内容 → 不同矩阵
-const qa = encodeQR('AAA');
-const qb = encodeQR('BBB');
-ok(JSON.stringify(qa.modules) !== JSON.stringify(qb.modules), '不同内容生成不同矩阵');
-
-// 同一个内容必须稳定（同样的输入两次编码结果一致）
-ok(JSON.stringify(encodeQR(QR_URL).modules) === JSON.stringify(encodeQR(QR_URL).modules), '同样内容编码结果稳定');
-
-// 超长内容应该报错而不是静默截断
-let tooLong = false;
-try {
-  encodeQR('x'.repeat(2000));
-} catch {
-  tooLong = true;
-}
-ok(tooLong, '超出容量时报错（不静默截断）');
-
 // ── [L7] 未登录时行为不变 ────────────────────────────────────
 
 console.log('\n[L7] 未登录 = 匿名，行为不降级');
@@ -236,29 +188,6 @@ ok((() => {
     return false;
   }
 })(), '没有凭证时不抛异常（调用方可以静默保持匿名）');
-
-// ── [L8] 风控码识别 ─────────────────────────────────────────
-// 8821 是实测遇到的（网易云「安全环境风险」+ 行为验证码）。
-// 这条约束的意义：风控码绝不能落进 'unknown'，否则前端既不报错也不前进，
-// 用户会卡在「已扫码，请确认」那一屏干等——这正是这次 bug 的现场。
-console.log('\n[L8] 风控码识别');
-
-ok(QR_STATUS[8821] === 'blocked', '8821 映射到 blocked（不再是 unknown）');
-ok(QR_STATUS[-462] === 'blocked', '-462 映射到 blocked');
-ok(QR_STATUS[8810] === 'blocked', '8810 映射到 blocked');
-ok(QR_STATUS[400] === 'blocked', '400 映射到 blocked');
-// 正常码不能被误伤
-ok(QR_STATUS[800] === 'expired', '800 仍是 expired（没被风控映射覆盖）');
-ok(QR_STATUS[801] === 'waiting', '801 仍是 waiting');
-ok(QR_STATUS[802] === 'scanned', '802 仍是 scanned');
-ok(QR_STATUS[803] === 'confirmed', '803 仍是 confirmed');
-ok(QR_STATUS[9999] === undefined, '未登记的码仍是 undefined（由调用方兜底成 unknown）');
-
-ok(BLOCKED_CODES[8821].includes('风险'), 'BLOCKED_CODES 给出人能看懂的原因');
-ok(typeof BLOCKED_CODES[-462] === 'string' && BLOCKED_CODES[-462].length > 0, '-462 也有原因文案');
-ok(isBlocked({ status: 'blocked', code: 8821 }), 'isBlocked 认得风控记录');
-ok(!isBlocked({ status: 'scanned', code: 802 }), 'isBlocked 不会把 802 当风控');
-ok(!isBlocked(null), 'isBlocked 对 null 安全');
 
 // ── [L9] 手动导入：输入清洗（不联网部分）─────────────────────
 console.log('\n[L9] 手动导入的输入清洗');

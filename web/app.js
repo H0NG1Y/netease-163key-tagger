@@ -594,25 +594,12 @@ $('cfg-root-browse').onclick = async () => {
 };
 $('btn-client').onclick = openClient;
 $('btn-login-close').onclick = closeLoginModal;
-$('btn-login-refresh').onclick = startQrLogin;
 $('btn-browser-login').onclick = startBrowserLogin;
-$('btn-goto-import').onclick = () => {
-  const wrap = $('login-import-wrap');
-  if (wrap) wrap.open = true;
-  openImportPanel();
-};
 $('btn-import-cancel').onclick = () => {
   const ta = $('import-cookie');
   if (ta) ta.value = '';
   setImportStatus('');
 };
-// 二维码折叠面板：展开时才去申请，避免一打开弹层就打风控接口
-$('login-qr-wrap').addEventListener('toggle', (e) => {
-  if (e.target.open) {
-    const box = $('qr-box');
-    if (box && /qr-hint/.test(box.innerHTML)) startQrLogin();
-  }
-});
 $('btn-import-submit').onclick = submitImportCookie;
 // Ctrl+Enter 直接提交，省得用户去点按钮
 $('import-cookie').addEventListener('keydown', (e) => {
@@ -716,25 +703,6 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// ── 登录（扫码）─────────────────────────────────────────────
-// 登录是增强项：没登录也能正常扫描/匹配/写入，这里只在拿到登录态时把按钮换成头像。
-// 任何情况下都不把 cookie 写进 DOM、日志或请求体。
-
-let loginPollTimer = null;
-
-function stopLoginPoll() {
-  if (loginPollTimer) {
-    clearInterval(loginPollTimer);
-    loginPollTimer = null;
-  }
-}
-
-function setLoginStatus(text, cls = '') {
-  const el = $('login-status');
-  if (!el) return;
-  el.textContent = text;
-  el.className = `login-status${cls ? ` ${cls}` : ''}`;
-}
 
 function setImportStatus(text, cls = '') {
   const el = $('import-status');
@@ -743,31 +711,6 @@ function setImportStatus(text, cls = '') {
   el.className = `import-status${cls ? ` ${cls}` : ''}`;
 }
 
-/** 收起风控提示块 */
-function hideBlocked() {
-  const box = $('login-blocked');
-  if (box) box.hidden = true;
-}
-
-/**
- * 展示风控拦截提示。
- * 文案要点：说清「不是你的操作有问题、也不是本工具的 bug」，给两个可行动的出口
- * （关代理重试 / 手动导入），redirectUrl 只作为链接文案展示，不自动跳转。
- */
-function showBlocked(info = {}) {
-  const box = $('login-blocked');
-  const txt = $('blocked-text');
-  if (!box || !txt) return;
-  const code = info.code ? `（code ${info.code}）` : '';
-  const msg = (info.message || '').trim();
-  let html = `网易云判定当前网络环境有风险${code}${msg ? `：${msg}` : ''}。`;
-  html += '<br />扫码这条路被风控挡住了，<strong>直接用上面的「用浏览器登录」</strong>最省事 —— 真实浏览器里登录不会触发风控。';
-  if (info.redirectUrl) {
-    html += `<br /><a href="${esc(info.redirectUrl)}" target="_blank" rel="noopener noreferrer">点这里查看网易云的风险提示页</a>`;
-  }
-  txt.innerHTML = html;
-  box.hidden = false;
-}
 
 /** 打开手动导入面板（风控时一键切换，也随时能从按钮进） */
 function openImportPanel() {
@@ -788,11 +731,8 @@ function closeImportPanel() {
 
 /** 导入成功后统一收尾：刷新头像 → 关弹层 */
 async function onLoginSucceeded(nickname) {
-  stopLoginPoll();
-  hideBlocked();
   closeImportPanel();
   await refreshLoginState();
-  setLoginStatus(`登录成功：${nickname || '(无昵称)'}`, 'ok');
   setTimeout(() => {
     $('login-modal').hidden = true;
   }, 900);
@@ -826,14 +766,6 @@ async function submitImportCookie() {
 }
 
 
-function showQr(data) {
-  const box = $('qr-box');
-  const mask = $('qr-mask');
-  box.innerHTML = data.svg || '<span class="qr-hint">二维码生成失败</span>';
-  mask.hidden = true;
-  const urlEl = $('login-url');
-  urlEl.textContent = data.url ? `扫不出来？把这段地址复制到手机浏览器：${data.url}` : '';
-}
 
 function renderAccount(st) {
   const box = $('account');
@@ -846,7 +778,7 @@ function renderAccount(st) {
     box.innerHTML = `<button class="btn ghost acct-btn acct-in" id="btn-account" title="点击查看登录状态 / 退出登录">${av}<span class="acct-name">${esc(name)}</span></button>`;
     $('btn-account').addEventListener('click', openAccountMenu);
   } else {
-    box.innerHTML = `<button class="btn ghost acct-btn" id="btn-login" title="用手机网易云 App 扫码登录，可提高 VIP 曲目的匹配成功率">登录</button>`;
+    box.innerHTML = `<button class="btn ghost acct-btn" id="btn-login" title="登录后可提高 VIP 曲目的匹配成功率">登录</button>`;
     $('btn-login').addEventListener('click', openLoginModal);
   }
 }
@@ -903,7 +835,7 @@ async function verifyLoginNow() {
       alert(`登录态有效：${r.nickname || '(无昵称)'}${r.userId ? ` (uid ${r.userId})` : ''}`);
     } else {
       await refreshLoginState();
-      alert(`登录态已失效：${r.reason || '未知原因'}\n建议重新扫码登录。`);
+      alert(`登录态已失效：${r.reason || '未知原因'}\n建议重新登录。`);
     }
   } catch (e) {
     alert(`校验失败：${e.message}`);
@@ -912,31 +844,19 @@ async function verifyLoginNow() {
 
 function openLoginModal() {
   $('login-modal').hidden = false;
-  // 默认停在「用浏览器登录」，不主动打扫码接口 —— 扫码现在是被风控的次要路径
-  $('qr-box').innerHTML = '<span class="qr-hint">展开后自动获取二维码</span>';
-  $('qr-mask').hidden = true;
-  $('login-url').textContent = '';
-  const qrWrap = $('login-qr-wrap');
-  if (qrWrap) qrWrap.open = false;
   const impWrap = $('login-import-wrap');
   if (impWrap) impWrap.open = false;
-  hideBlocked();
   closeImportPanel();
-  setLoginStatus('');
   setBrowserStatus('');
   // 顺着服务端状态恢复：如果上次的浏览器登录还开着，接着显示
   syncBrowserLoginStatus();
 }
 
 function closeLoginModal() {
-  stopLoginPoll();
   stopBrowserPoll();
   $('login-modal').hidden = true;
-  hideBlocked();
   closeImportPanel();
   setBrowserStatus('');
-  // 关掉弹层也告诉服务端放弃这个会话，避免下次复用一个已经没人看的码
-  api('/api/login/cancel', { method: 'POST' }).catch(() => {});
 }
 
 /* ── 浏览器登录（主推）──────────────────────────────────────
@@ -1020,67 +940,6 @@ async function syncBrowserLoginStatus() {
     }
   } catch {
     /* 忽略 */
-  }
-}
-
-async function startQrLogin() {
-  stopLoginPoll();
-  hideBlocked();
-  try {
-    const d = await api('/api/login/start', { method: 'POST' });
-    if (!d.ok) throw new Error(d.error || '取二维码失败');
-    showQr(d);
-    setLoginStatus('等待扫码…');
-    loginPollTimer = setInterval(pollLogin, 2000);
-  } catch (e) {
-    setLoginStatus(`获取二维码失败：${e.message}`, 'bad');
-  }
-}
-
-async function pollLogin() {
-  try {
-    const d = await api('/api/login/poll');
-    if (d.status === 'waiting') {
-      setLoginStatus('等待扫码…');
-      return;
-    }
-    if (d.status === 'scanned') {
-      setLoginStatus('已扫码，请在手机上点「确认登录」…', 'warn');
-      return;
-    }
-    if (d.status === 'expired') {
-      stopLoginPoll();
-      $('qr-mask').hidden = false;
-      setLoginStatus('二维码已过期，点「换一张」重新获取', 'bad');
-      return;
-    }
-    // 风控拦截：不是「再等等」，直接给出口
-    if (d.reason === 'blocked' || d.status === 'blocked') {
-      stopLoginPoll();
-      $('qr-mask').hidden = false;
-      setLoginStatus('扫码被网易云风控拦截', 'bad');
-      showBlocked(d);
-      return;
-    }
-    if (d.status === 'confirmed' && d.ok) {
-      await onLoginSucceeded(d.nickname);
-      return;
-    }
-    if (d.reason === 'no-cookie') {
-      stopLoginPoll();
-      setLoginStatus('登录成功但没拿到凭证，请重试', 'bad');
-      return;
-    }
-    if (d.reason === 'poll-error') {
-      // 单次网络抖动，继续轮询，别打断用户
-      return;
-    }
-    if (d.reason === 'no-session') {
-      stopLoginPoll();
-      setLoginStatus('登录会话已失效，点「换一张」重新获取', 'bad');
-    }
-  } catch (e) {
-    // 轮询失败静默重试，避免刷屏
   }
 }
 
