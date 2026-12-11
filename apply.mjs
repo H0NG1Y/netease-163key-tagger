@@ -21,6 +21,8 @@ import { build163Key, parse163Key, TAG_PREFIX } from './lib/163key.mjs';
 import { readTags, write163Key, detectFormat, parseId3v2, parseFlac, isProtected, PROTECTED_ROOTS, addProtectedRoot } from './lib/tags.mjs';
 import { parseFilename, pickBest, DURATION_TOLERANCE_MS } from './lib/match.mjs';
 import { systemMusicDir } from './lib/paths.mjs';
+import { readCredential, writeCredential, clearCredential, maskCookie, hasLoginToken } from './lib/credential.mjs';
+import { loginByQrcode, verifyCookie } from './lib/login.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // exe 态：源码被释放到临时目录，配置与产物必须落在用户数据目录，
@@ -147,7 +149,24 @@ async function loadApi(apiPath) {
   for (const fn of ['searchSong', 'getSongDetail', 'to163Meta']) {
     if (typeof mod[fn] !== 'function') throw new Error(`API 模块 ${p} 缺少导出函数 ${fn}()`);
   }
+  applyStoredCredential(mod);
   return mod;
+}
+
+/**
+ * 把本地登录凭证注入请求层。
+ *
+ * 优先级：环境变量 NETEASE_COOKIE（显式指定，测试与临时用）> 本地 cookie.json。
+ * 两者都没有 → 什么都不做，请求保持匿名，行为和登录功能上线前完全一致。
+ * 这里刻意不打印任何 cookie 内容，连打码后的都不打印——报告/日志里不许出现凭据。
+ */
+function applyStoredCredential(mod) {
+  if (typeof mod.configureNeteaseApi !== 'function') return null;
+  if (process.env.NETEASE_COOKIE) return { source: 'env', nickname: '', userId: null };
+  const cred = readCredential(DATA);
+  if (!cred) return null;
+  mod.configureNeteaseApi({ cookie: cred.cookie });
+  return { source: 'file', nickname: cred.nickname, userId: cred.userId };
 }
 
 /**
@@ -715,12 +734,131 @@ function cmdVerify(flags) {
   return problems.length;
 }
 
+// ── login / logout / whoami ──────────────────────────────────
+// 登录是「增强」不是「前置」：没登录照样能匿名搜索，只是 VIP / 高码率等
+// 接口会降级。所以这三个命令失败也不该影响其它命令。
+
+async function cmdLogin(flags) {
+  const timeoutMs = Number(flags.timeout ?? 180000);
+  const intervalMs = Math.max(500, Number(flags.interval ?? 2000));
+
+  console.log('正在向网易云申请登录二维码…');
+  const result = await loginByQrcode({
+    timeoutMs,
+    intervalMs,
+    onEvent: (e) => {
+      if (e.type === 'qrcode') {
+        console.log('');
+        console.log('请用「网易云音乐」手机 App 扫描下面的二维码：');
+        console.log('');
+        console.log(e.ascii);
+        console.log('');
+        console.log('（扫不出来时，把这段地址手动粘到手机浏览器 / 二维码工具里：）');
+        console.log(`  ${e.url}`);
+        console.log('');
+        console.log('等待扫码…');
+      } else if (e.type === 'status') {
+        if (e.status === 'waiting') return; // 801 反复出现，别刷屏
+        if (e.status === 'scanned') console.log('✓ 已扫码，请在手机上点「确认登录」…');
+        else if (e.status === 'expired') console.log('✗ 二维码已过期');
+        else console.log(`  状态：${e.status} (${e.code}) ${e.message || ''}`);
+      } else if (e.type === 'poll-error') {
+        console.log(`  （轮询出错，继续重试：${e.message}）`);
+      }
+    },
+  });
+
+  if (!result.ok) {
+    const why = {
+      expired: '二维码过期了，重新跑一次 login 即可',
+      timeout: `等了 ${Math.round(timeoutMs / 1000)} 秒还没扫码，已放弃`,
+      cancelled: '已取消',
+      'no-cookie': `收到登录成功但没拿到 MUSIC_U（${result.detail || ''}）`,
+    }[result.reason] || result.reason;
+    console.error(`\n登录失败：${why}`);
+    return 1;
+  }
+
+  const acc = result.account || {};
+  const info = writeCredential(DATA, {
+    cookie: result.cookie,
+    nickname: acc.nickname || '',
+    userId: acc.userId ?? null,
+    avatarUrl: acc.avatarUrl || '',
+  });
+
+  console.log('');
+  console.log(`✓ 登录成功：${acc.nickname || '(未取到昵称)'}${acc.userId ? ` (uid ${acc.userId})` : ''}`);
+  console.log(`  凭证已保存：${info.path}（${info.bytes} 字节）`);
+  console.log(
+    info.acl.ok
+      ? `  文件权限已收紧：${info.acl.method} → ${info.acl.detail}`
+      : `  ⚠ 文件权限收紧失败（${info.acl.method}: ${info.acl.detail}），请自行确认该文件仅本人可读`,
+  );
+  console.log('');
+  console.log('  提醒：这是明文凭据，能直接登录你的网易云账号。别提交到 git、别发给别人。');
+  console.log('  退出登录：node apply.mjs logout');
+  return 0;
+}
+
+function cmdLogout() {
+  const r = clearCredential(DATA);
+  if (r.removed) console.log(`✓ 已删除本地登录凭证：${r.path}`);
+  else console.log(`本来就是未登录状态（${r.path} ${r.reason || '不存在'}）`);
+  return 0;
+}
+
+async function cmdWhoami(flags) {
+  const cred = readCredential(DATA);
+  if (!cred) {
+    const envCookie = process.env.NETEASE_COOKIE;
+    if (envCookie && hasLoginToken(envCookie)) {
+      console.log('当前：未保存本地凭证，但检测到环境变量 NETEASE_COOKIE');
+      const v = await verifyCookie(envCookie);
+      console.log(v.valid ? `✓ 该 cookie 有效：${v.nickname || '(无昵称)'} (uid ${v.userId})` : `✗ 该 cookie 无效：${v.reason}`);
+      return v.valid ? 0 : 1;
+    }
+    console.log('当前：未登录（匿名模式）');
+    console.log('登录后能拿到更完整的元数据（VIP / 高码率）。登录：node apply.mjs login');
+    return 0;
+  }
+
+  console.log(`凭证文件：${path.join(DATA, 'cookie.json')}`);
+  console.log(`保存时间：${cred.savedAt || '未知'}`);
+  console.log(`Cookie  ：${maskCookie(cred.cookie)}`);
+
+  if (flags.offline) {
+    console.log(`记录昵称：${cred.nickname || '(未记录)'}${cred.userId ? ` (uid ${cred.userId})` : ''}`);
+    console.log('（--offline 未联网校验）');
+    return 0;
+  }
+
+  process.stdout.write('正在校验登录态…');
+  const v = await verifyCookie(cred.cookie);
+  process.stdout.write('\r');
+  if (v.valid) {
+    console.log(`✓ 登录态有效：${v.nickname || cred.nickname || '(无昵称)'} (uid ${v.userId ?? cred.userId ?? '-'})`);
+    // 顺手把最新昵称写回，下次离线也能看到
+    if (v.nickname && v.nickname !== cred.nickname) {
+      try {
+        writeCredential(DATA, { ...cred, nickname: v.nickname, userId: v.userId, avatarUrl: v.avatarUrl });
+      } catch {
+        /* 回写失败不影响结论 */
+      }
+    }
+    return 0;
+  }
+  console.log(`✗ 登录态已失效：${v.reason}`);
+  console.log('  建议重新登录：node apply.mjs login');
+  return 1;
+}
+
 // ── self-test ────────────────────────────────────────────────
 
 function cmdSelfTest() {
   let bad = 0;
   let ran = 0;
-  for (const t of ['test/tags.selftest.mjs', 'test/match.selftest.mjs', 'test/meta.selftest.mjs', 'test/e2e.mjs']) {
+  for (const t of ['test/tags.selftest.mjs', 'test/match.selftest.mjs', 'test/meta.selftest.mjs', 'test/login.selftest.mjs', 'test/records-source.selftest.mjs', 'test/root-history.selftest.mjs', 'test/pick-folder.selftest.mjs', 'test/e2e.mjs']) {
     const p = path.join(HERE, t);
     if (!fs.existsSync(p)) {
       console.log(`  (跳过，不存在) ${t}`);
@@ -785,6 +923,9 @@ const USAGE = `netease-163key-tagger
                           [--no-flac-comment-copy] [--include-review] [--all]
                           [--meta] [--cover]
   node apply.mjs verify   [--root DIR] [--report FILE] [--out FILE]
+  node apply.mjs login    [--timeout MS] [--interval MS]
+  node apply.mjs logout
+  node apply.mjs whoami   [--offline]
   node apply.mjs self-test
 
 默认 root = ${DEFAULT_ROOT}（系统音乐文件夹 %USERPROFILE%\\Music，可在设置里改）
@@ -792,7 +933,13 @@ verify 不再需要备份副本：它校验每个文件的 163key 自洽性，�
 来证明音频区没被这次写入动过。
 apply 默认只写「高置信度自动匹配」的记录；--include-review 放行中等置信度，--all 放行全部。
 match 默认每个查询拉 --search-limit 条（默认 100）——匿名搜索里翻唱会挤满前 20 条，
-原唱在更深的位置；每个文件最多试 --max-queries 个查询（默认 2），拿到时长自洽的自动候选就收手。`;
+原唱在更深的位置；每个文件最多试 --max-queries 个查询（默认 2），拿到时长自洽的自动候选就收手。
+
+登录是可选的增强项：不登录也能匿名搜索、匹配、写标签，功能不降级。
+login 用手机网易云 App 扫码，成功后把登录凭证明文存到
+%USERPROFILE%\\.netease-163key-tagger\\cookie.json（仅本人可读），用于提高
+VIP / 高码率曲目的元数据命中率。logout 删除该文件；whoami 查看当前登录态。
+注意：该文件等价于账号密码，别提交到 git、别外传。`;
 
 // 入口分发。
 // 用 async IIFE 包住、不在模块顶层 await：顶层 await 会让本文件成为
@@ -815,6 +962,15 @@ export const done = (async () => {
         break;
       case 'verify':
         process.exitCode = cmdVerify(flags) ? 1 : 0;
+        break;
+      case 'login':
+        process.exitCode = await cmdLogin(flags);
+        break;
+      case 'logout':
+        process.exitCode = cmdLogout(flags);
+        break;
+      case 'whoami':
+        process.exitCode = await cmdWhoami(flags);
         break;
       case 'self-test':
         process.exitCode = cmdSelfTest() ? 1 : 0;

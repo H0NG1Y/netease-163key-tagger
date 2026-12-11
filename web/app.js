@@ -1,4 +1,6 @@
 // 前端逻辑：无框架、无构建。所有重活都在 apply.mjs 子进程里，这里只负责展示与转发。
+import { pickRecordSource } from './records-source.js';
+
 const $ = (id) => document.getElementById(id);
 
 const state = {
@@ -12,6 +14,7 @@ const state = {
   filterText: '',
   current: null,
   pickedId: null,
+  login: null,
 };
 
 // ── 小工具 ────────────────────────────────────────────────
@@ -68,31 +71,19 @@ async function loadState() {
 }
 
 async function loadRecords() {
-  try {
-    const rep = await api('/api/report');
-    state.report = rep;
-    state.records = rep.records || [];
-  } catch {
-    state.report = null;
-    const scan = await api('/api/scan-result');
-    state.scan = scan;
-    // 还没匹配：把扫描结果伪装成记录，让用户先看到文件
-    state.records = (scan?.records || []).map((r) => ({
-      file: r.file,
-      format: r.format,
-      localTitle: r.title,
-      localArtist: r.artist,
-      localAlbum: r.album,
-      localDurationMs: r.durationMs,
-      hasKey: r.hasKey,
-      key163: r.key163,
-      confidence: null,
-      auto: false,
-      best: null,
-      top: [],
-      unscanned: true,
-    }));
-  }
+  // 两个接口都取回来再决定用哪个：扫完还没匹配时，报告接口会正常返回一份
+  // 空的/过期的报告（200，不是抛错），只看 try/catch 会把新扫到的文件全吞掉。
+  // 接口本身失败不能让整页空白，退化成「只有那一份」继续走。
+  let rep = null;
+  let scan = null;
+  const results = await Promise.allSettled([api('/api/report'), api('/api/scan-result')]);
+  if (results[0].status === 'fulfilled') rep = results[0].value;
+  if (results[1].status === 'fulfilled') scan = results[1].value;
+
+  const picked = pickRecordSource(rep, scan);
+  state.report = picked.report;
+  state.scan = picked.scan;
+  state.records = picked.records;
   render();
 }
 
@@ -456,6 +447,72 @@ function renderClient(off, roots) {
 
 // ── 设置 ──────────────────────────────────────────────────
 
+/**
+ * 音乐目录快捷选择：只放系统音乐夹一个「默认」按钮 + 历史记录（每条带 ×）+ 清空。
+ * 其他目录通过「浏览…」走后端原生对话框选，浏览器本身拿不到绝对路径。
+ */
+async function renderMusicRootChoices() {
+  const box = $('cfg-root-hints');
+  box.textContent = '加载中…';
+  let roots = { systemMusicDir: '', candidates: [] };
+  try {
+    roots = await api('/api/music-roots');
+  } catch {
+    /* 接口失败也不挡设置面板，下面照样渲染历史 */
+  }
+  const history = Array.isArray(state.config.rootHistory) ? state.config.rootHistory : [];
+  const sys = roots.systemMusicDir || '';
+  const parts = [];
+  parts.push('<div class="cfg-root-default">默认：');
+  if (sys) {
+    parts.push(`<button class="btn sm" data-root="${esc(sys)}" title="${esc(sys)}">${esc(sys)}</button>`);
+  } else {
+    parts.push('<span class="sub">%USERPROFILE%\\Music</span>');
+  }
+  parts.push('</div>');
+  parts.push('<div class="cfg-root-history">历史：');
+  if (!history.length) {
+    parts.push('<span class="sub">（无）</span>');
+  } else {
+    for (const h of history) {
+      parts.push(
+        `<span class="cfg-root-item"><button class="btn sm" data-root="${esc(h)}" title="${esc(h)}">${esc(h)}</button>` +
+          `<button class="btn sm cfg-root-del" data-del-root="${esc(h)}" title="从历史里删除">×</button></span>`,
+      );
+    }
+  }
+  parts.push('<button class="btn sm ghost" id="cfg-root-clear">清空历史</button></div>');
+  box.innerHTML = parts.join('');
+
+  box.querySelectorAll('button[data-root]').forEach((b) =>
+    b.addEventListener('click', () => {
+      $('cfg-root').value = b.dataset.root;
+    }),
+  );
+  box.querySelectorAll('button[data-del-root]').forEach((b) =>
+    b.addEventListener('click', async () => {
+      try {
+        const r = await api(`/api/root-history?path=${encodeURIComponent(b.dataset.delRoot)}`, { method: 'DELETE' });
+        state.config.rootHistory = r.rootHistory || [];
+        renderMusicRootChoices();
+      } catch (e) {
+        alert(e.message);
+      }
+    }),
+  );
+  const clear = $('cfg-root-clear');
+  if (clear)
+    clear.addEventListener('click', async () => {
+      try {
+        const r = await api('/api/root-history', { method: 'DELETE' });
+        state.config.rootHistory = r.rootHistory || [];
+        renderMusicRootChoices();
+      } catch (e) {
+        alert(e.message);
+      }
+    });
+}
+
 function openSettings() {
   const c = state.config;
   $('cfg-root').value = c.root || '';
@@ -464,7 +521,9 @@ function openSettings() {
   $('cfg-queries').value = c.maxQueries ?? 2;
   $('cfg-sleep').value = c.sleepMs ?? 300;
   $('cfg-hints').textContent = '';
+  $('cfg-root-hints').textContent = '';
   $('modal-settings').hidden = false;
+  renderMusicRootChoices();
   api('/api/download-roots')
     .then((r) => {
       if (!r.candidates?.length) return;
@@ -515,7 +574,59 @@ $('btn-cancel').onclick = async () => {
   log('已请求取消…');
 };
 $('btn-settings').onclick = openSettings;
+$('cfg-root-browse').onclick = async () => {
+  const btn = $('cfg-root-browse');
+  btn.disabled = true;
+  btn.textContent = '选择中…';
+  try {
+    const r = await api('/api/pick-folder', { method: 'POST', body: { initial: $('cfg-root').value } });
+    if (r.cancelled) {
+      if (r.error) alert(r.error);
+      return;
+    }
+    if (r.path) $('cfg-root').value = r.path;
+  } catch (e) {
+    alert(e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '浏览…';
+  }
+};
 $('btn-client').onclick = openClient;
+$('btn-login-close').onclick = closeLoginModal;
+$('btn-login-refresh').onclick = startQrLogin;
+$('btn-browser-login').onclick = startBrowserLogin;
+$('btn-goto-import').onclick = () => {
+  const wrap = $('login-import-wrap');
+  if (wrap) wrap.open = true;
+  openImportPanel();
+};
+$('btn-import-cancel').onclick = () => {
+  const ta = $('import-cookie');
+  if (ta) ta.value = '';
+  setImportStatus('');
+};
+// 二维码折叠面板：展开时才去申请，避免一打开弹层就打风控接口
+$('login-qr-wrap').addEventListener('toggle', (e) => {
+  if (e.target.open) {
+    const box = $('qr-box');
+    if (box && /qr-hint/.test(box.innerHTML)) startQrLogin();
+  }
+});
+$('btn-import-submit').onclick = submitImportCookie;
+// Ctrl+Enter 直接提交，省得用户去点按钮
+$('import-cookie').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    submitImportCookie();
+  }
+});
+$('login-modal').addEventListener('click', (e) => {
+  if (e.target === $('login-modal')) closeLoginModal();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('login-modal').hidden) closeLoginModal();
+});
 $('cfg-save').onclick = saveSettings;
 $('cfg-cancel').onclick = () => ($('modal-settings').hidden = true);
 $('client-close').onclick = () => ($('modal-client').hidden = true);
@@ -605,6 +716,393 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// ── 登录（扫码）─────────────────────────────────────────────
+// 登录是增强项：没登录也能正常扫描/匹配/写入，这里只在拿到登录态时把按钮换成头像。
+// 任何情况下都不把 cookie 写进 DOM、日志或请求体。
+
+let loginPollTimer = null;
+
+function stopLoginPoll() {
+  if (loginPollTimer) {
+    clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+}
+
+function setLoginStatus(text, cls = '') {
+  const el = $('login-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `login-status${cls ? ` ${cls}` : ''}`;
+}
+
+function setImportStatus(text, cls = '') {
+  const el = $('import-status');
+  if (!el) return;
+  el.textContent = text;
+  el.className = `import-status${cls ? ` ${cls}` : ''}`;
+}
+
+/** 收起风控提示块 */
+function hideBlocked() {
+  const box = $('login-blocked');
+  if (box) box.hidden = true;
+}
+
+/**
+ * 展示风控拦截提示。
+ * 文案要点：说清「不是你的操作有问题、也不是本工具的 bug」，给两个可行动的出口
+ * （关代理重试 / 手动导入），redirectUrl 只作为链接文案展示，不自动跳转。
+ */
+function showBlocked(info = {}) {
+  const box = $('login-blocked');
+  const txt = $('blocked-text');
+  if (!box || !txt) return;
+  const code = info.code ? `（code ${info.code}）` : '';
+  const msg = (info.message || '').trim();
+  let html = `网易云判定当前网络环境有风险${code}${msg ? `：${msg}` : ''}。`;
+  html += '<br />扫码这条路被风控挡住了，<strong>直接用上面的「用浏览器登录」</strong>最省事 —— 真实浏览器里登录不会触发风控。';
+  if (info.redirectUrl) {
+    html += `<br /><a href="${esc(info.redirectUrl)}" target="_blank" rel="noopener noreferrer">点这里查看网易云的风险提示页</a>`;
+  }
+  txt.innerHTML = html;
+  box.hidden = false;
+}
+
+/** 打开手动导入面板（风控时一键切换，也随时能从按钮进） */
+function openImportPanel() {
+  const panel = $('import-panel');
+  if (!panel) return;
+  panel.hidden = false;
+  setImportStatus('');
+  setTimeout(() => $('import-cookie')?.focus(), 30);
+}
+
+function closeImportPanel() {
+  const panel = $('import-panel');
+  if (panel) panel.hidden = true;
+  const ta = $('import-cookie');
+  if (ta) ta.value = ''; // 关掉就把明文清掉，不在 DOM 里留着
+  setImportStatus('');
+}
+
+/** 导入成功后统一收尾：刷新头像 → 关弹层 */
+async function onLoginSucceeded(nickname) {
+  stopLoginPoll();
+  hideBlocked();
+  closeImportPanel();
+  await refreshLoginState();
+  setLoginStatus(`登录成功：${nickname || '(无昵称)'}`, 'ok');
+  setTimeout(() => {
+    $('login-modal').hidden = true;
+  }, 900);
+}
+
+async function submitImportCookie() {
+  const ta = $('import-cookie');
+  const btn = $('btn-import-submit');
+  const raw = (ta?.value || '').trim();
+  if (!raw) {
+    setImportStatus('请先粘贴 Cookie 或 MUSIC_U 的值。', 'bad');
+    return;
+  }
+  if (btn) btn.disabled = true;
+  setImportStatus('正在校验…');
+  try {
+    const d = await api('/api/login/import', { method: 'POST', body: { cookie: raw } });
+    if (!d.ok) {
+      setImportStatus(d.reason || '导入失败', 'bad');
+      return;
+    }
+    // 成功路径：先把输入框清掉再走公共收尾，避免明文留在 DOM
+    if (ta) ta.value = '';
+    setImportStatus(`导入成功：${d.nickname || '(无昵称)'}`, 'ok');
+    await onLoginSucceeded(d.nickname);
+  } catch (e) {
+    setImportStatus(`导入失败：${e.message}`, 'bad');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+
+function showQr(data) {
+  const box = $('qr-box');
+  const mask = $('qr-mask');
+  box.innerHTML = data.svg || '<span class="qr-hint">二维码生成失败</span>';
+  mask.hidden = true;
+  const urlEl = $('login-url');
+  urlEl.textContent = data.url ? `扫不出来？把这段地址复制到手机浏览器：${data.url}` : '';
+}
+
+function renderAccount(st) {
+  const box = $('account');
+  if (!box) return;
+  if (st.loggedIn) {
+    const name = st.nickname || `uid ${st.userId ?? '-'}`;
+    const av = st.avatarUrl
+      ? `<img class="avatar" src="${esc(st.avatarUrl)}?param=64y64" alt="" />`
+      : `<span class="avatar avatar-ph">${esc((st.nickname || '?').slice(0, 1))}</span>`;
+    box.innerHTML = `<button class="btn ghost acct-btn acct-in" id="btn-account" title="点击查看登录状态 / 退出登录">${av}<span class="acct-name">${esc(name)}</span></button>`;
+    $('btn-account').addEventListener('click', openAccountMenu);
+  } else {
+    box.innerHTML = `<button class="btn ghost acct-btn" id="btn-login" title="用手机网易云 App 扫码登录，可提高 VIP 曲目的匹配成功率">登录</button>`;
+    $('btn-login').addEventListener('click', openLoginModal);
+  }
+}
+
+function openAccountMenu() {
+  const st = state.login || {};
+  if (!st.loggedIn) return;
+  const old = $('acct-menu');
+  if (old) {
+    old.remove();
+    return; // 再点一次收起
+  }
+  const menu = document.createElement('div');
+  menu.className = 'acct-menu';
+  menu.id = 'acct-menu';
+  menu.innerHTML = `
+    <div class="acct-head">
+      <strong>${esc(st.nickname || '(无昵称)')}</strong>
+      <span class="acct-uid">${st.userId ? `uid ${esc(st.userId)}` : ''}</span>
+    </div>
+    <div class="acct-saved">凭证保存于 ${esc(st.savedAt || '未知')}</div>
+    <button class="acct-item" id="acct-verify">校验登录态</button>
+    <button class="acct-item danger" id="acct-logout">退出登录（删除本地凭证）</button>
+  `;
+  document.body.appendChild(menu);
+  const btn = $('btn-account');
+  const r = btn.getBoundingClientRect();
+  menu.style.top = `${r.bottom + 6 + window.scrollY}px`;
+  menu.style.left = `${Math.max(8, r.right - 240 + window.scrollX)}px`;
+  $('acct-verify').addEventListener('click', () => {
+    menu.remove();
+    verifyLoginNow();
+  });
+  $('acct-logout').addEventListener('click', async () => {
+    menu.remove();
+    if (confirm('确定退出登录？本地 cookie.json 会被删除。')) await doLogout();
+  });
+  setTimeout(() => {
+    const off = (ev) => {
+      if (!menu.contains(ev.target) && !btn.contains(ev.target)) {
+        menu.remove();
+        document.removeEventListener('click', off);
+      }
+    };
+    document.addEventListener('click', off);
+  }, 0);
+}
+
+async function verifyLoginNow() {
+  try {
+    const r = await api('/api/login/verify', { method: 'POST' });
+    if (r.valid) {
+      await refreshLoginState();
+      alert(`登录态有效：${r.nickname || '(无昵称)'}${r.userId ? ` (uid ${r.userId})` : ''}`);
+    } else {
+      await refreshLoginState();
+      alert(`登录态已失效：${r.reason || '未知原因'}\n建议重新扫码登录。`);
+    }
+  } catch (e) {
+    alert(`校验失败：${e.message}`);
+  }
+}
+
+function openLoginModal() {
+  $('login-modal').hidden = false;
+  // 默认停在「用浏览器登录」，不主动打扫码接口 —— 扫码现在是被风控的次要路径
+  $('qr-box').innerHTML = '<span class="qr-hint">展开后自动获取二维码</span>';
+  $('qr-mask').hidden = true;
+  $('login-url').textContent = '';
+  const qrWrap = $('login-qr-wrap');
+  if (qrWrap) qrWrap.open = false;
+  const impWrap = $('login-import-wrap');
+  if (impWrap) impWrap.open = false;
+  hideBlocked();
+  closeImportPanel();
+  setLoginStatus('');
+  setBrowserStatus('');
+  // 顺着服务端状态恢复：如果上次的浏览器登录还开着，接着显示
+  syncBrowserLoginStatus();
+}
+
+function closeLoginModal() {
+  stopLoginPoll();
+  stopBrowserPoll();
+  $('login-modal').hidden = true;
+  hideBlocked();
+  closeImportPanel();
+  setBrowserStatus('');
+  // 关掉弹层也告诉服务端放弃这个会话，避免下次复用一个已经没人看的码
+  api('/api/login/cancel', { method: 'POST' }).catch(() => {});
+}
+
+/* ── 浏览器登录（主推）──────────────────────────────────────
+ * 服务端会起一个独立 Chrome 让用户自己登录，我们这边只轮询状态。
+ * 不在这里做任何 cookie 处理 —— 凭证全程不出服务端。
+ */
+let browserPollTimer = null;
+
+function setBrowserStatus(text, kind) {
+  const el = $('browser-login-status');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'primary-note' + (kind ? ` ${kind}` : '');
+}
+
+function stopBrowserPoll() {
+  if (browserPollTimer) {
+    clearInterval(browserPollTimer);
+    browserPollTimer = null;
+  }
+  const btn = $('btn-browser-login');
+  if (btn) btn.disabled = false;
+}
+
+async function startBrowserLogin() {
+  const btn = $('btn-browser-login');
+  if (btn) btn.disabled = true;
+  setBrowserStatus('正在打开浏览器…', 'wait');
+  try {
+    const d = await api('/api/login/browser/start', { method: 'POST' });
+    if (!d.ok) {
+      setBrowserStatus(d.error || '启动浏览器失败', 'bad');
+      if (btn) btn.disabled = false;
+      return;
+    }
+    setBrowserStatus(`登录小窗已打开，请在里面登录网易云音乐…`, 'wait');
+    stopBrowserPoll();
+    browserPollTimer = setInterval(pollBrowserLogin, 1500);
+  } catch (e) {
+    setBrowserStatus(`启动失败：${e.message}`, 'bad');
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function pollBrowserLogin() {
+  let d;
+  try {
+    d = await api('/api/login/browser/status');
+  } catch {
+    return; // 网络抖动，下一轮再试
+  }
+  if (d.status === 'running') {
+    if (d.message) setBrowserStatus(d.message, 'wait');
+    return;
+  }
+  if (d.status === 'done') {
+    stopBrowserPoll();
+    setBrowserStatus(`登录成功：${d.nickname || '(无昵称)'}`, 'ok');
+    await onLoginSucceeded(d.nickname);
+    return;
+  }
+  if (d.status === 'failed') {
+    stopBrowserPoll();
+    setBrowserStatus(d.message || '浏览器登录失败', 'bad');
+    return;
+  }
+}
+
+/** 打开弹层时恢复一次状态（用户可能中途关过弹层但浏览器还开着） */
+async function syncBrowserLoginStatus() {
+  try {
+    const d = await api('/api/login/browser/status');
+    if (d.status === 'running') {
+      setBrowserStatus(d.message || '正在等待登录…', 'wait');
+      stopBrowserPoll();
+      browserPollTimer = setInterval(pollBrowserLogin, 1500);
+    } else if (d.status === 'done') {
+      setBrowserStatus(`登录成功：${d.nickname || '(无昵称)'}`, 'ok');
+    } else if (d.status === 'failed') {
+      setBrowserStatus(d.message || '上次登录失败', 'bad');
+    }
+  } catch {
+    /* 忽略 */
+  }
+}
+
+async function startQrLogin() {
+  stopLoginPoll();
+  hideBlocked();
+  try {
+    const d = await api('/api/login/start', { method: 'POST' });
+    if (!d.ok) throw new Error(d.error || '取二维码失败');
+    showQr(d);
+    setLoginStatus('等待扫码…');
+    loginPollTimer = setInterval(pollLogin, 2000);
+  } catch (e) {
+    setLoginStatus(`获取二维码失败：${e.message}`, 'bad');
+  }
+}
+
+async function pollLogin() {
+  try {
+    const d = await api('/api/login/poll');
+    if (d.status === 'waiting') {
+      setLoginStatus('等待扫码…');
+      return;
+    }
+    if (d.status === 'scanned') {
+      setLoginStatus('已扫码，请在手机上点「确认登录」…', 'warn');
+      return;
+    }
+    if (d.status === 'expired') {
+      stopLoginPoll();
+      $('qr-mask').hidden = false;
+      setLoginStatus('二维码已过期，点「换一张」重新获取', 'bad');
+      return;
+    }
+    // 风控拦截：不是「再等等」，直接给出口
+    if (d.reason === 'blocked' || d.status === 'blocked') {
+      stopLoginPoll();
+      $('qr-mask').hidden = false;
+      setLoginStatus('扫码被网易云风控拦截', 'bad');
+      showBlocked(d);
+      return;
+    }
+    if (d.status === 'confirmed' && d.ok) {
+      await onLoginSucceeded(d.nickname);
+      return;
+    }
+    if (d.reason === 'no-cookie') {
+      stopLoginPoll();
+      setLoginStatus('登录成功但没拿到凭证，请重试', 'bad');
+      return;
+    }
+    if (d.reason === 'poll-error') {
+      // 单次网络抖动，继续轮询，别打断用户
+      return;
+    }
+    if (d.reason === 'no-session') {
+      stopLoginPoll();
+      setLoginStatus('登录会话已失效，点「换一张」重新获取', 'bad');
+    }
+  } catch (e) {
+    // 轮询失败静默重试，避免刷屏
+  }
+}
+
+async function refreshLoginState() {
+  try {
+    state.login = await api('/api/login/state');
+    renderAccount(state.login);
+  } catch {
+    /* 拿不到登录态就保持原样 */
+  }
+}
+
+async function doLogout() {
+  try {
+    await api('/api/login/logout', { method: 'POST' });
+    await refreshLoginState();
+    alert('已退出登录，本地凭证已删除。');
+  } catch (e) {
+    alert(`退出失败：${e.message}`);
+  }
+}
+
 // ── SSE ───────────────────────────────────────────────────
 
 function connectSSE() {
@@ -635,6 +1133,7 @@ function connectSSE() {
   try {
     await loadState();
     await loadRecords();
+    await refreshLoginState();
     connectSSE();
     log('就绪。① 扫描 → ② 匹配 → 复核 → ③ 写入 → ④ 校验。');
   } catch (e) {

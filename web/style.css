@@ -713,6 +713,33 @@ tbody tr:last-child td {
 .cfg-hint button {
   margin: 3px 4px 0 0;
 }
+.cfg-root-line {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+.cfg-root-line input {
+  flex: 1;
+  min-width: 0;
+}
+.cfg-root-default,
+.cfg-root-history {
+  margin: 4px 0;
+}
+.cfg-root-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 6px;
+}
+.cfg-root-del {
+  min-width: 24px;
+  padding: 2px 5px !important;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
 .warn {
   background: var(--amber-soft);
   color: var(--amber);
@@ -762,4 +789,396 @@ tbody tr:last-child td {
 }
 .hintbox li {
   margin: 3px 0;
+}
+
+/* ── 登录（扫码）─────────────────────────────────────────── */
+
+.account {
+  display: inline-flex;
+  align-items: center;
+}
+.acct-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 200px;
+}
+.acct-in {
+  padding-left: 5px;
+}
+.avatar {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 700;
+}
+.acct-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 140px;
+}
+
+/* 账号下拉菜单 */
+.acct-menu {
+  position: absolute;
+  z-index: 80;
+  width: 240px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: 0 12px 32px rgba(16, 24, 40, 0.18);
+  padding: 6px;
+}
+.acct-head {
+  padding: 8px 10px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.acct-head strong {
+  font-size: 13px;
+}
+.acct-uid,
+.acct-saved {
+  font-size: 11px;
+  color: var(--muted);
+}
+.acct-saved {
+  padding: 0 10px 8px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+.acct-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.acct-item:hover {
+  background: var(--accent-soft);
+}
+.acct-item.danger {
+  color: var(--red);
+}
+.acct-item.danger:hover {
+  background: var(--red-soft);
+}
+
+/* 登录弹层 */
+.login-card {
+  width: min(430px, 100%);
+}
+.login-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+.login-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+/* ── 主推：浏览器登录 ── */
+.login-primary {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(236, 65, 65, 0.07), rgba(236, 65, 65, 0.02));
+  border: 1px solid rgba(236, 65, 65, 0.28);
+}
+.login-primary .primary-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--red);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.login-primary .primary-title::before {
+  content: "★";
+  font-size: 11px;
+}
+.login-primary .primary-desc {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.login-primary .primary-desc strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.btn.wide {
+  width: 100%;
+}
+.primary-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+  min-height: 0;
+  text-align: center;
+  word-break: break-word;
+}
+.primary-note.wait {
+  color: var(--amber);
+}
+.primary-note.ok {
+  color: var(--green);
+  font-weight: 600;
+}
+.primary-note.bad {
+  color: var(--red);
+}
+
+/* 「其他登录方式」分隔线 */
+.login-alt {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 18px 0 10px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.login-alt::before,
+.login-alt::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+/* 可折叠的次级登录方式 */
+.login-sec {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  margin-bottom: 8px;
+  background: rgba(0, 0, 0, 0.012);
+}
+.login-sec > summary {
+  cursor: pointer;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  list-style: none;
+  user-select: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.login-sec > summary::-webkit-details-marker {
+  display: none;
+}
+.login-sec > summary::before {
+  content: "▸";
+  font-size: 10px;
+  transition: transform 0.15s;
+}
+.login-sec[open] > summary::before {
+  transform: rotate(90deg);
+}
+.login-sec > summary:hover {
+  color: var(--text);
+}
+.login-sec-body {
+  padding: 4px 12px 14px;
+}
+.login-sec-body .import-panel {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+.qr-wrap {
+  position: relative;
+  width: 232px;
+  margin: 0 auto;
+}
+.qr-box {
+  width: 232px;
+  height: 232px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #fff;
+  display: grid;
+  place-items: center;
+  padding: 8px;
+}
+.qr-box svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.qr-hint {
+  font-size: 12px;
+  color: var(--muted);
+}
+.qr-mask {
+  position: absolute;
+  inset: 0;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.86);
+  backdrop-filter: blur(1px);
+}
+.login-status {
+  text-align: center;
+  margin: 12px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  min-height: 20px;
+}
+.login-status.ok {
+  color: var(--green);
+}
+.login-status.warn {
+  color: var(--amber);
+}
+.login-status.bad {
+  color: var(--red);
+}
+.login-url {
+  margin: 6px 0 0;
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: center;
+  word-break: break-all;
+  line-height: 1.5;
+  min-height: 0;
+}
+.login-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+/* 风控拦截提示块 */
+.login-blocked {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--red-soft);
+  border: 1px solid rgba(220, 38, 38, 0.25);
+}
+.login-blocked .blocked-text {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.6;
+  color: var(--red);
+  word-break: break-word;
+}
+.login-blocked .blocked-hint {
+  margin: 0 0 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.login-blocked a {
+  color: var(--accent);
+  word-break: break-all;
+}
+
+/* 手动导入面板 */
+.import-panel {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+.import-how {
+  margin: 0 0 10px;
+  font-size: 11.5px;
+  line-height: 1.75;
+  color: var(--muted);
+}
+.import-how code,
+.import-how kbd {
+  font-size: 11px;
+  background: rgba(0, 0, 0, 0.06);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+.import-label {
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  margin-bottom: 5px;
+  color: var(--muted);
+}
+.import-input {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  min-height: 62px;
+  padding: 8px 10px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  outline: none;
+  word-break: break-all;
+}
+.import-input:focus {
+  border-color: var(--accent);
+}
+.import-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.import-status {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  min-height: 0;
+}
+.import-status.ok {
+  color: var(--green);
+}
+.import-status.bad {
+  color: var(--red);
+}
+.import-warn {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+
+.login-privacy {
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  background: var(--amber-soft);
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--amber);
+}
+.login-privacy code {
+  font-size: 11px;
+  background: rgba(0, 0, 0, 0.06);
+  padding: 1px 4px;
+  border-radius: 4px;
+  word-break: break-all;
 }

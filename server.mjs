@@ -21,6 +21,12 @@ import { readTags, getProtectedRoots, addProtectedRoot } from './lib/tags.mjs';
 import * as api from './lib/netease-api.mjs';
 import { isDefiniteUgc, catalogScore, parseFilename, pickBest, DURATION_TOLERANCE_MS } from './lib/match.mjs';
 import { systemMusicDir } from './lib/paths.mjs';
+import { readCredential, writeCredential, clearCredential, hasLoginToken } from './lib/credential.mjs';
+import { createLoginSession, checkLogin, verifyCookie, fetchAccount, importCookie } from './lib/login.mjs';
+import { loginViaBrowser, findBrowser } from './lib/browser-login.mjs';
+import { toSvg } from './lib/qrcode.mjs';
+import { pushRootHistory, removeRootFromHistory, MAX_ROOT_HISTORY } from './lib/root-history.mjs';
+import { buildPickFolderCommand } from './lib/pick-folder.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 // exe 态由启动器注入：ASSETS 指向释放出来的资源目录，DATA 指向用户数据目录。
@@ -50,6 +56,8 @@ const DEFAULT_CONFIG = {
   searchLimit: 100,
   maxQueries: 2,
   sleepMs: 300,
+  // 用户手动选过的音乐目录历史（最多 10 条，最近用的在最前）
+  rootHistory: [],
 };
 
 function loadConfig() {
@@ -64,10 +72,64 @@ function saveConfig(cfg) {
 }
 let config = loadConfig();
 delete config.backup; // v0.3.1 起不再有「备份目录」，老配置里的残留字段直接丢掉
+if (!Array.isArray(config.rootHistory)) config.rootHistory = [];
 if (Array.isArray(config.protect)) for (const d of config.protect) if (d) addProtectedRoot(d);
 
 /** 实际生效的音乐目录：设置里留空就落到系统自带的音乐文件夹 */
 const effectiveRoot = () => config.root || systemMusicDir();
+
+// ── 登录（扫码）───────────────────────────────────────────────
+// 登录是增强项，不是前置条件：没登录照样匿名搜索/匹配/写标签。
+// 凭证文件 cookie.json 只在服务端内存里流转，绝不出现在任何报告、日志、SSE 事件里。
+
+/** 当前进行中的扫码会话（同一时刻只允许一个，避免两个二维码互相抢） */
+let loginSession = null;
+
+/**
+ * 浏览器登录会话（主推的登录方式）。
+ * 起一个真 Chrome 让用户自己登录，我们轮询拿 cookie —— 这样不触发网易云的扫码风控。
+ * 状态放模块级是因为登录是一个「跨多个 HTTP 请求」的长流程：
+ *   前端 POST /start 之后靠 GET /status 轮询，而不是让一个请求挂 5 分钟。
+ */
+let browserLogin = null; // { status, startedAt, browser, message, cancelled, result }
+let browserLoginToken = 0; // 每次开局自增，旧会话的异步回调靠它作废，防串台
+
+/** 把本地凭证注入 API 请求层；没有就保持匿名 */
+function applyStoredCredential() {
+  const cred = readCredential(DATA);
+  if (cred) api.configureNeteaseApi({ cookie: cred.cookie });
+  else api.configureNeteaseApi({ cookie: '' });
+  return cred;
+}
+
+/** 给前端看的登录态（不含 cookie 本体） */
+function loginState() {
+  const cred = readCredential(DATA);
+  return {
+    loggedIn: !!cred,
+    nickname: cred?.nickname || '',
+    userId: cred?.userId ?? null,
+    avatarUrl: cred?.avatarUrl || '',
+    savedAt: cred?.savedAt || '',
+    pending: loginSession
+      ? { status: loginSession.status, code: loginSession.code, unikey: loginSession.unikey }
+      : null,
+    apiCookieConfigured: !!api.getApiStats?.().cookieConfigured,
+  };
+}
+
+applyStoredCredential();
+
+/** 扫码会话 → 前端需要的二维码数据（SVG + 兜底 URL） */
+function qrPayload(s) {
+  return {
+    unikey: s.unikey,
+    url: s.url,
+    svg: toSvg(s.url, { scale: 6, margin: 2 }),
+    status: s.status,
+    code: s.code,
+  };
+}
 
 // ── 任务管理 ─────────────────────────────────────────────────
 
@@ -437,6 +499,60 @@ function json(res, code, obj) {
   res.end(body);
 }
 
+/**
+ * 调 PowerShell 的 FolderBrowserDialog 弹原生目录选择框。
+ * 脚本用 -EncodedCommand（UTF-16LE base64）传参：中文初始路径不会像写文件那样被编码打坏，
+ * 也干脆不落临时文件，省掉清理。PowerShell 输出强制 UTF-8，Node 侧 toString('utf8') 原样还原。
+ * 90 秒超时：超时或异常都返回 {cancelled:true}，绝不把 HTTP 请求挂死。
+ */
+function pickFolderNative(initialDir) {
+  return new Promise((resolve) => {
+    // 生产默认 90 秒；测试可用环境变量缩短，避免自动化里真弹框挂死。
+    const pickTimeoutMs = Number(process.env.NETEASE_163KEY_PICK_TIMEOUT_MS || 90000);
+    let child = null;
+    let done = false;
+    let timer = null;
+    const finish = (value) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    try {
+      // -EncodedCommand 要求 UTF-16LE；脚本生成放在纯函数里，中文路径有单测覆盖。
+      const encoded = buildPickFolderCommand(initialDir);
+      child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let stdout = '';
+      let stderr = '';
+      child.stdout.on('data', (c) => { stdout += c.toString(); });
+      child.stderr.on('data', (c) => { stderr += c.toString(); });
+      child.on('error', (e) => finish({ cancelled: true, error: `启动文件夹对话框失败：${e.message}` }));
+      child.on('close', (code) => {
+        const line = stdout.split(/\r?\n/).find((x) => x.startsWith('selected='));
+        if (line) {
+          const picked = path.resolve(line.slice('selected='.length).trim());
+          try {
+            if (fs.statSync(picked).isDirectory()) return finish({ cancelled: false, path: picked });
+          } catch {
+            return finish({ cancelled: true, error: '所选路径不是有效目录' });
+          }
+        }
+        if (code === 0) return finish({ cancelled: true });
+        finish({ cancelled: true, error: `文件夹对话框异常：${stderr.trim().slice(0, 300) || `exit ${code}`}` });
+      });
+      timer = setTimeout(() => {
+        try { child.kill(); } catch { /* 已经退出了 */ }
+        finish({ cancelled: true, timeout: true });
+      }, pickTimeoutMs);
+    } catch (e) {
+      finish({ cancelled: true, error: `文件夹对话框异常：${e.message}` });
+    }
+  });
+}
+
 async function handleApi(req, res, url) {
   const p = url.pathname;
 
@@ -454,6 +570,304 @@ async function handleApi(req, res, url) {
     });
   }
 
+  if (p === '/api/login/state') {
+    return json(res, 200, loginState());
+  }
+
+  // 开一个新的扫码会话，返回二维码 SVG（前端直接塞进弹层）
+  if (p === '/api/login/start' && req.method === 'POST') {
+    if (loginSession && loginSession.status !== 'expired') {
+      // 已经有一个在等，直接复用它，别让用户看到两个二维码
+      return json(res, 200, { ok: true, reused: true, ...qrPayload(loginSession) });
+    }
+    try {
+      const s = await createLoginSession();
+      loginSession = { ...s, status: 'waiting', code: 801, createdAt: Date.now() };
+      return json(res, 200, { ok: true, ...qrPayload(loginSession) });
+    } catch (e) {
+      loginSession = null;
+      return json(res, 500, { ok: false, error: e.message });
+    }
+  }
+
+  // 轮询：前端每 2 秒打一次，服务端去问网易云
+  if (p === '/api/login/poll') {
+    if (!loginSession) return json(res, 200, { ok: false, reason: 'no-session', status: 'expired', code: 800 });
+    // 本地也判一次过期：网易云的 unikey 大约 5 分钟，这里按 4 分钟兜底
+    if (Date.now() - loginSession.createdAt > 4 * 60 * 1000 && loginSession.status === 'waiting') {
+      loginSession = { ...loginSession, status: 'expired', code: 800 };
+      return json(res, 200, { ok: false, reason: 'expired', status: 'expired', code: 800 });
+    }
+    try {
+      const r = await checkLogin(loginSession.unikey);
+      // [DIAG-LOGIN] 临时诊断：定位「手机点确认后一直卡在 802」。撤除时删掉这个 if 块即可。
+      // r.raw 是响应体（不含 cookie 值，cookie 只在 Set-Cookie 头里，那边已打码）；env 开关与 login.mjs 共用。
+      if (process.env.NETEASE_DIAG_LOGIN === '1') {
+        console.log(
+          `[DIAG-POLL] status=${r.status} code=${r.code} cookie=${r.cookie ? 'YES' : 'NO'} raw=${JSON.stringify(r.raw)}`,
+        );
+      }
+      loginSession = { ...loginSession, status: r.status, code: r.code };
+      if (r.status === 'expired') {
+        return json(res, 200, { ok: false, reason: 'expired', status: 'expired', code: r.code });
+      }
+      // 风控拦截（8821 / -462 / ...）：这不是「再等等就好」，得让用户换环境或改用手动导入。
+      // 会话直接废掉，避免「换一张」又拿回同一个被拦的码。
+      if (r.status === 'blocked') {
+        loginSession = null;
+        return json(res, 200, {
+          ok: false,
+          reason: 'blocked',
+          status: 'blocked',
+          code: r.code,
+          message: r.message || '',
+          redirectUrl: r.redirectUrl || '',
+          captchaId: r.captchaId || '',
+        });
+      }
+      if (r.status === 'confirmed') {
+        if (!r.cookie) {
+          loginSession = null;
+          return json(res, 200, { ok: false, reason: 'no-cookie', status: 'confirmed', code: r.code });
+        }
+        const acc = await fetchAccount(r.cookie);
+        const info = writeCredential(DATA, {
+          cookie: r.cookie,
+          nickname: acc.nickname || '',
+          userId: acc.userId ?? null,
+          avatarUrl: acc.avatarUrl || '',
+        });
+        api.configureNeteaseApi({ cookie: r.cookie });
+        loginSession = null;
+        return json(res, 200, {
+          ok: true,
+          status: 'confirmed',
+          code: r.code,
+          nickname: acc.nickname || '',
+          userId: acc.userId ?? null,
+          avatarUrl: acc.avatarUrl || '',
+          acl: info.acl,
+        });
+      }
+      return json(res, 200, { ok: true, status: r.status, code: r.code, message: r.message || '' });
+    } catch (e) {
+      // 单次轮询失败不算登录失败，前端会继续轮询
+      return json(res, 200, { ok: false, reason: 'poll-error', status: loginSession.status, error: e.message });
+    }
+  }
+
+  if (p === '/api/login/cancel' && req.method === 'POST') {
+    loginSession = null;
+    return json(res, 200, { ok: true });
+  }
+
+  // 联网校验当前凭证是否还有效（whoami 的 Web 版）
+  if (p === '/api/login/verify' && req.method === 'POST') {
+    const cred = readCredential(DATA);
+    if (!cred) return json(res, 200, { valid: false, reason: '未登录' });
+    const v = await verifyCookie(cred.cookie);
+    if (v.valid && (v.nickname !== cred.nickname || v.userId !== cred.userId)) {
+      try {
+        writeCredential(DATA, { ...cred, nickname: v.nickname, userId: v.userId, avatarUrl: v.avatarUrl });
+      } catch {
+        /* 回写失败不影响结论 */
+      }
+    }
+    if (!v.valid) {
+      // 失效就顺手清掉，免得每次请求都带着一个废 cookie
+      clearCredential(DATA);
+      api.configureNeteaseApi({ cookie: '' });
+    }
+    return json(res, 200, { valid: v.valid, nickname: v.nickname, userId: v.userId, avatarUrl: v.avatarUrl, reason: v.reason });
+  }
+
+  if (p === '/api/login/logout' && req.method === 'POST') {
+    const r = clearCredential(DATA);
+    api.configureNeteaseApi({ cookie: '' });
+    loginSession = null;
+    return json(res, 200, { ok: true, removed: r.removed });
+  }
+
+  /**
+   * 浏览器登录：开真 Chrome 让用户自己登录，我们自动读 cookie。
+   * 这是主推方式 —— 真实浏览器里登录不会触发 8821 风控。
+   *
+   * 流程拆成 POST /start 起头 + GET /status 轮询，避免一个请求挂 5 分钟：
+   *   POST /api/login/browser/start  → { ok, browser }
+   *   GET  /api/login/browser/status → { status: running|done|failed, message, account? }
+   *   POST /api/login/browser/cancel → 中止并清理
+   */
+  if (p === '/api/login/browser/start' && req.method === 'POST') {
+    // 允许前端指定优先浏览器：'auto'（默认，正在用的优先）/ 'edge' / 'chrome'
+    let prefer = 'auto';
+    try {
+      const b = JSON.parse((await readBody(req)) || '{}');
+      const v = String(b.prefer || '').toLowerCase();
+      if (v === 'edge' || v === 'chrome') prefer = v;
+    } catch {
+      /* 空body/非JSON = auto */
+    }
+    const found = findBrowser({ prefer });
+    if (!found) {
+      return json(res, 200, {
+        ok: false,
+        reason: 'no-browser',
+        error: '没找到 Edge 或 Chrome。请改用「手动导入 Cookie」。',
+      });
+    }
+    if (browserLogin && browserLogin.status === 'running') {
+      // 已经在等了，别开第二个浏览器窗口
+      return json(res, 200, { ok: true, reused: true, browser: browserLogin.browser, status: 'running' });
+    }
+
+    const token = ++browserLoginToken;
+    browserLogin = {
+      status: 'running',
+      startedAt: Date.now(),
+      browser: found.name,
+      message: `正在打开 ${found.name}…`,
+      cancelled: false,
+      result: null,
+    };
+
+    // 后台跑，立刻返回，前端轮询 /status
+    (async () => {
+      try {
+        const r = await loginViaBrowser({
+          timeoutMs: 5 * 60 * 1000,
+          intervalMs: 1500,
+          prefer,
+          isCancelled: () => browserLoginToken !== token || !!browserLogin?.cancelled,
+          onEvent: (e) => {
+            if (browserLoginToken !== token) return;
+            if (e.type === 'waiting') browserLogin.message = e.message;
+            else if (e.type === 'launching') browserLogin.message = `正在打开 ${e.browser}…`;
+            else if (e.type === 'browser-ready') browserLogin.message = `登录小窗已打开，请在里面登录网易云音乐`;
+          },
+        });
+
+        if (browserLoginToken !== token) return; // 已被新一轮顶替，丢弃结果
+
+        // 窗口被关时可能「抢救」到 cookie（用户登录完直接关窗），一样按成功处理
+        const rescuedCookie = r.cookie || '';
+        if (rescuedCookie && hasLoginToken(rescuedCookie)) {
+          const v = await verifyCookie(rescuedCookie);
+          if (!v.valid) {
+            browserLogin = {
+              ...browserLogin,
+              status: 'failed',
+              message: `读到了登录态但校验不通过：${v.reason || '未知原因'}`,
+            };
+            return;
+          }
+          const info = writeCredential(DATA, {
+            cookie: rescuedCookie,
+            nickname: v.nickname || '',
+            userId: v.userId ?? null,
+            avatarUrl: v.avatarUrl || '',
+          });
+          api.configureNeteaseApi({ cookie: rescuedCookie });
+          loginSession = null;
+          browserLogin = {
+            ...browserLogin,
+            status: 'done',
+            message: `登录成功：${v.nickname || '(无昵称)'}`,
+            result: {
+              nickname: v.nickname || '',
+              userId: v.userId ?? null,
+              avatarUrl: v.avatarUrl || '',
+              acl: info.acl,
+              browser: r.browser || found.name,
+            },
+          };
+          return;
+        }
+
+        browserLogin = {
+          ...browserLogin,
+          status: 'failed',
+          message:
+            r.reason === 'cancelled'
+              ? '已取消'
+              : r.reason === 'window-closed'
+                ? '浏览器窗口被关闭，没有读到登录态'
+                : r.reason === 'timeout'
+                  ? '等了 5 分钟没检测到登录，请重试'
+                  : r.detail || r.reason || '浏览器登录失败',
+        };
+      } catch (e) {
+        if (browserLoginToken !== token) return;
+        browserLogin = { ...browserLogin, status: 'failed', message: `浏览器登录出错：${e.message}` };
+      }
+    })();
+
+    return json(res, 200, { ok: true, browser: found.name, status: 'running' });
+  }
+
+  if (p === '/api/login/browser/status') {
+    if (!browserLogin) return json(res, 200, { status: 'idle' });
+    return json(res, 200, {
+      status: browserLogin.status,
+      browser: browserLogin.browser,
+      message: browserLogin.message,
+      elapsedMs: Date.now() - browserLogin.startedAt,
+      ...(browserLogin.result || {}),
+    });
+  }
+
+  if (p === '/api/login/browser/cancel' && req.method === 'POST') {
+    if (browserLogin && browserLogin.status === 'running') {
+      browserLogin = { ...browserLogin, cancelled: true, status: 'failed', message: '已取消' };
+    }
+    return json(res, 200, { ok: true });
+  }
+
+  /**
+   * 手动导入 Cookie —— 绕开扫码风控的主方案。
+   * 请求体 { cookie: "MUSIC_U=xxx" }（也可以是完整 Cookie 串）。
+   *
+   * 安全口径：这里收到的 cookie **绝不**写日志、绝不回显、绝不进 out/ 报告。
+   * 回包里只有昵称 / uid / 头像，以及「校验为什么没过」这一类不含凭证的说明。
+   */
+  if (p === '/api/login/import' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch {
+      return json(res, 400, { ok: false, reason: '请求体不是合法 JSON' });
+    }
+    const raw = typeof body.cookie === 'string' ? body.cookie : '';
+    let r;
+    try {
+      r = await importCookie(raw);
+    } catch (e) {
+      return json(res, 200, { ok: false, reason: `校验失败：${e.message}` });
+    }
+    if (!r.ok) {
+      // 注意：r.cookie 这里可能带值，但**不返回给前端**，只在服务端内部流转
+      return json(res, 200, { ok: false, reason: r.reason || '导入失败', needsLoginToken: !!r.needsLoginToken });
+    }
+    try {
+      const info = writeCredential(DATA, {
+        cookie: r.cookie,
+        nickname: r.account.nickname || '',
+        userId: r.account.userId ?? null,
+        avatarUrl: r.account.avatarUrl || '',
+      });
+      api.configureNeteaseApi({ cookie: r.cookie });
+      loginSession = null; // 已经拿到正牌凭证，没在等的扫码会话留着没意义
+      return json(res, 200, {
+        ok: true,
+        nickname: r.account.nickname || '',
+        userId: r.account.userId ?? null,
+        avatarUrl: r.account.avatarUrl || '',
+        acl: info.acl,
+      });
+    } catch (e) {
+      return json(res, 200, { ok: false, reason: `保存凭证失败：${e.message}` });
+    }
+  }
+
   if (p === '/api/config' && req.method === 'POST') {
     const body = JSON.parse((await readBody(req)) || '{}');
     for (const k of ['root', 'downloadRoot']) {
@@ -461,6 +875,12 @@ async function handleApi(req, res, url) {
     }
     for (const k of ['searchLimit', 'maxQueries', 'sleepMs']) {
       if (body[k] != null && Number.isFinite(Number(body[k]))) config[k] = Number(body[k]);
+    }
+    // 保存非空音乐目录时，自动记入历史（置顶/去重/上限由纯函数负责）
+    if (config.root) config.rootHistory = pushRootHistory(config.rootHistory, config.root);
+    // 也接受前端整体覆盖（单条删/清空走专门的接口，这里只接受数组）
+    if (Array.isArray(body.rootHistory)) {
+      config.rootHistory = pushRootHistory(body.rootHistory, config.root || '', MAX_ROOT_HISTORY);
     }
     saveConfig(config);
     return json(res, 200, { ok: true, config, root: effectiveRoot(), protectedRoots: getProtectedRoots() });
@@ -842,12 +1262,53 @@ async function handleApi(req, res, url) {
     return json(res, 200, { clientLibDir: clientLibDir(), candidates: suggestDownloadRoots() });
   }
 
+  // 音乐目录候选：默认只给系统音乐夹一个。
+  // 其他本地目录走「浏览…」原生对话框手选，历史走单独的接口，不再堆一排在设置面板里。
+  if (p === '/api/music-roots') {
+    const sys = systemMusicDir();
+    let exists = false;
+    try {
+      exists = fs.statSync(sys).isDirectory();
+    } catch {
+      /* 系统音乐夹可能还没建，仍然返回路径给前端展示 */
+    }
+    return json(res, 200, {
+      systemMusicDir: sys,
+      candidates: exists ? [{ path: sys, label: '系统「音乐」文件夹（默认）' }] : [],
+    });
+  }
+
+  // 历史记录：DELETE /api/root-history?path=xxx 删单条（归一匹配）；不带 path 清空。
+  if (p === '/api/root-history' && req.method === 'DELETE') {
+    const target = url.searchParams.get('path');
+    config.rootHistory = target ? removeRootFromHistory(config.rootHistory, target) : [];
+    saveConfig(config);
+    return json(res, 200, { ok: true, rootHistory: config.rootHistory });
+  }
+
   if (p === '/api/offline') {
     try {
       return json(res, 200, readOfflineTracks());
     } catch (e) {
       return json(res, 500, { found: false, error: e.message });
     }
+  }
+
+  // 原生文件夹选择对话框：浏览器拿不到绝对路径，只能由本地服务弹系统框。
+  // 只在用户点「浏览…」时调用；90 秒无人操作自动超时，临时脚本用完即删。
+  if (p === '/api/pick-folder' && req.method === 'POST') {
+    if (process.platform !== 'win32') {
+      return json(res, 200, { cancelled: true, error: '仅在 Windows 上支持原生目录选择' });
+    }
+    let initial = '';
+    try {
+      const body = JSON.parse((await readBody(req)) || '{}');
+      if (typeof body.initial === 'string') initial = body.initial.trim();
+    } catch {
+      /* 空 body 也允许，直接打开默认位置 */
+    }
+    const result = await pickFolderNative(initial);
+    return json(res, 200, result);
   }
 
   if (p === '/api/log') {

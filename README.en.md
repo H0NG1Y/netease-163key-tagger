@@ -251,13 +251,69 @@ Two more subtle ones: the client only reads the **last** `COMM` frame (a key pla
 ## Data and privacy
 
 - Only reads the music folder you choose.
-- Network is used for two things: catalog search, and cover download (only when you tick the cover option).
+- Network is used for three things: catalog search, cover download (only when you tick the cover option), and login.
 - Reports, caches and logs stay in the app data folder; nothing is uploaded.
 - Any folder you register as protected is refused at write time; write attempts error out.
 - Dry-run by default; writing requires explicit confirmation.
 - Never modifies anything inside the client install directory; the Client Check opens a copy of the database read-only.
 
 > Writing to the client's `webdb.dat` by hand is dangerous and unnecessary — the client creates the row itself once the tag is right.
+
+### About logging in (optional)
+
+**The tool works fully without logging in.** Anonymous mode searches, matches and writes 163key just
+the same — logging in is not a prerequisite. It only improves metadata hit rate for VIP / high-bitrate
+tracks, where anonymous requests may return `code 404 / -110`.
+
+If you do log in:
+
+| | |
+| --- | --- |
+| **What is stored** | Your NetEase Cloud Music cookie, restricted to `MUSIC_U`, `__csrf`, `NMTID`, `MUSIC_A`, `__remember_me`, plus nickname, user id, avatar URL and a timestamp |
+| **Where** | `%USERPROFILE%\.netease-163key-tagger\cookie.json` (one plain-text JSON file) |
+| **How it is protected** | Immediately after writing, ACLs are tightened with `icacls /inheritance:r /grant:r <you>:F` so only your account can read it (`chmod 600` off Windows) |
+| **Leak surface** | Never written into any report, log or progress event under `out/`, never shown in the web UI or terminal (`whoami` prints a masked value only). `cookie.json` is in `.gitignore` |
+| **How to remove** | Avatar menu → "Log out", `node apply.mjs logout`, or just delete the file |
+| **When it expires** | The tool detects an invalid cookie, deletes the file and falls back to anonymous mode. `node apply.mjs whoami` verifies on demand |
+
+⚠ **Plain-text storage, stated plainly**: that file is equivalent to your account credentials — anyone
+who reads it can sign in as you. There is deliberately **no encryption**, because the key would have to
+live on the same machine; encrypting would only move the plaintext and imply a safety that is not there.
+So: do not commit it, do not send it to anyone, do not put it on a synced or shared drive.
+If that risk is not acceptable, **just don't log in** — anonymous mode is fully functional.
+
+#### Three ways to log in
+
+Open the login dialog from the "登录" button in the header. **The first one is recommended:**
+
+| Way | How | Notes |
+| --- | --- | --- |
+| **① Sign in with a browser** (recommended) | Click "用浏览器登录" → a separate Chrome window opens → sign in to NetEase Cloud Music normally → the tool reads the session and closes the window | Signing in from a real browser does not trip NetEase's risk control; no DevTools, no pasting |
+| ② QR code | Expand "用手机扫码登录" → scan with the mobile app → confirm on the phone | Some networks get blocked by NetEase's risk control (code 8821 + a captcha); if so, use way ① |
+| ③ Paste the cookie manually (fallback) | Sign in in your own browser → F12 → Application → Cookies → copy the `MUSIC_U` value → paste it in | Last resort when the other two don't work |
+
+Command line equivalent is `node apply.mjs login` (QR). Your password never passes through this tool.
+
+**Details of way ①**, since it launches a browser:
+
+- **Which browser**: it prefers whichever of Edge / Chrome is **already running right now**, and falls
+  back to Edge first when neither is. Windows ships Edge and that is what most people use day to day, so
+  Chrome is no longer hard-coded first — doing that produced "the tool opened a Chrome window even though
+  I was using Edge", which looks like a window that refuses to close. Pass `{"prefer":"edge"}` or
+  `{"prefer":"chrome"}` to force one; the default is `auto`.
+- It runs the browser in `--app=` mode, so the window has a title bar only — **no address bar, tab strip or
+  toolbar**, the same look as a typical third-party sign-in popup.
+- The window is centred on screen at 580×740. That size is measured, not guessed: NetEase's PC login
+  dialog is a fixed 542×433 and is not responsive, so anything narrower clips it.
+- It uses a **throwaway profile**, so it never touches your everyday browser — no need to close your
+  existing Chrome windows, and your session is not left behind in your normal profile.
+- The tool can only see cookies from that throwaway profile; it **cannot read anything from your other sites**.
+- The window closes itself after login and the temp profile is deleted (a failed delete only logs a warning).
+- It gives up after 5 minutes of waiting; cancelling or closing the window also aborts and cleans up.
+- Browser discovery checks common install paths first, then the Windows registry, so a non-default drive works.
+
+**What a blocked QR login looks like**: red text saying NetEase considers the network risky (code 8821),
+plus a button that switches you to manual import. It is not a bug in this tool — just switch methods.
 
 ## FAQ
 
